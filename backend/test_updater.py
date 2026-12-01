@@ -2,6 +2,7 @@
 import hashlib
 import io
 import os
+import shutil
 import socket
 import tarfile
 import tempfile
@@ -343,6 +344,38 @@ class TestSwap:
         updater.atomic_swap(d, _stage(root, b"V2"), label="v2")
         assert (d.live / "llama-swap.exe").read_bytes() == b"V2"
         assert (d.live / "llama-swap.yaml").read_text() == "models:\n  a: {}\n"
+
+    def test_update_preserves_directory_and_glob(self, tmp_path):
+        """A preserved dir (models/) and a preserved glob (*.bat) survive the swap."""
+        root = tmp_path / "root"
+        d = updater.ComponentDirs(
+            live=root / "basalt",
+            downloads=root / "downloads",
+            staging=root / "downloads" / "staging-basalt",
+            backups=root / "backups" / "basalt",
+            logs=root / "logs",
+        )
+
+        def _stage_basalt(v):
+            staging = d.staging
+            if staging.exists():
+                shutil.rmtree(staging)
+            (staging / "bin").mkdir(parents=True, exist_ok=True)
+            (staging / "bin" / "basalt.exe").write_bytes(v)
+            return staging
+
+        updater.atomic_swap(d, _stage_basalt(b"V1"), label="v1")
+        (d.live / "models").mkdir()
+        (d.live / "models" / "x.bin").write_bytes(b"DATA")
+        (d.live / "run.bat").write_text("@echo off")
+        updater.atomic_swap(d, _stage_basalt(b"V2"), label="v1")
+        assert (d.live / "bin" / "basalt.exe").read_bytes() == b"V2"
+        assert (d.live / "models" / "x.bin").read_bytes() == b"DATA"
+        assert (d.live / "run.bat").read_text() == "@echo off"
+        # the backup is payload-only: models are not copied into it
+        backup = [p for p in d.backups.iterdir() if p.name.startswith("basalt-v1-")]
+        assert len(backup) == 1
+        assert not (backup[0] / "models").exists()
 
     def test_first_install_has_nothing_to_preserve(self, tmp_path):
         root = tmp_path / "root"

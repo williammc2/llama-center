@@ -50,39 +50,39 @@ def _preserve_names(component: str) -> tuple[str, ...]:
     return PRESERVED_CONFIGS.get(component, DEFAULT_PRESERVED)
 
 
-def _saved_configs(live: Path, component: str) -> dict[str, Path]:
-    """Snapshot preserved files/dirs to a temp dir. {rel_path: snapshot_path}.
-    Patterns (e.g. "*.bat") expand to every matching path."""
+def _saved_configs(live: Path, component: str) -> tuple[dict[str, Path], Path]:
+    """Move preserved files/dirs out of the live dir to a temp dir (same volume
+    as `live`, so this is a rename, not a copy).
+
+    Returns ({rel_path: temp_path}, tmp_root). Patterns (e.g. "*.bat") expand
+    to every matching path. The temp dir is only created when something matched.
+    """
     tmp = live.parent / f".preserve-{time.time_ns()}"
-    tmp.mkdir(parents=True, exist_ok=True)
     saved: dict[str, Path] = {}
     for pat in _preserve_names(component):
         for src in sorted(live.glob(pat)):
+            if not (src.is_file() or src.is_dir()):
+                continue
             rel = src.relative_to(live)
             dest = tmp / rel
             dest.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_file():
-                shutil.copy2(str(src), str(dest))
-            elif src.is_dir():
-                shutil.copytree(str(src), str(dest))
-            else:
-                continue
+            shutil.move(str(src), str(dest))
             saved[str(rel)] = dest
-    return saved
+    return saved, tmp
 
 
-def _restore_configs(live: Path, saved: dict[str, Path]) -> None:
+def _restore_configs(live: Path, saved: dict[str, Path], tmp: Path) -> None:
+    """Move preserved files/dirs back into `live` (same volume → rename)."""
     for rel, src in saved.items():
         dst = live / rel
-        if src.is_file():
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(str(src), str(dst))
-        elif src.is_dir():
-            if dst.exists():
+        if dst.exists():
+            if dst.is_dir() and not dst.is_symlink():
                 shutil.rmtree(dst)
-            shutil.copytree(str(src), str(dst))
+            else:
+                dst.unlink()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
     if saved:
-        tmp = next(iter(saved.values())).parent
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -259,13 +259,13 @@ def atomic_swap(
         raise UpdateError("swap: staging is missing or empty")
     backups.mkdir(parents=True, exist_ok=True)
     backup_name = None
-    saved = _saved_configs(live, component) if live.exists() else {}
+    saved, tmp = _saved_configs(live, component) if live.exists() else ({}, Path(""))
     if live.exists():
         backup_name = _backup_name(component, label)
         shutil.move(str(live), str(backups / backup_name))
     live.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(staging_content), str(live))
-    _restore_configs(live, saved)
+    _restore_configs(live, saved, tmp)
     existing = sorted(
         (p for p in backups.iterdir() if p.is_dir()),
         key=lambda p: p.name,
@@ -301,11 +301,11 @@ def rollback(dirs: ComponentDirs) -> bool:
     if not names:
         return False
     backup = backups / names[0]
-    saved = _saved_configs(live, backups.name) if live.exists() else {}
+    saved, tmp = _saved_configs(live, backups.name) if live.exists() else ({}, Path(""))
     if live.exists():
         shutil.move(str(live), str(backups / (names[0] + ".failed")))
     shutil.move(str(backup), str(live))
-    _restore_configs(live, saved)
+    _restore_configs(live, saved, tmp)
     return True
 
 
